@@ -15,8 +15,10 @@
 //
 // - Routine reads are posted synchronously (bounded by the configured
 // Timeout, enforced per post); on a transient access-audit failure they are
-// buffered to a local Outbox and retried by a background drainer with
-// jittered backoff, so a brief outage degrades gracefully. A circuit
+// buffered to a local Outbox and retried by a background drainer, with a
+// jittered wait that doubles up to five minutes and no limit on the number of
+// tries, so an outage degrades gracefully. A record the sink refuses as
+// invalid is set aside and logged, not retried (see Client.Drain). A circuit
 // breaker (BreakerThreshold/BreakerCooldown) protects interactive latency
 // against a slow-but-up sink by buffering immediately while open.
 // - Privileged/elevated access (operator break-glass, export, erasure, DSAR
@@ -32,13 +34,14 @@
 // errors. Callers MUST treat routine-record errors as non-fatal for the user
 // operation (log + continue) — failing user reads on audit back-pressure
 // inverts the graceful-degradation design. Alert on the `dropped` outcome of
-// MetricRecordsTotal instead. Dropped records are handed to the optional
-// DeadLetter sink before being discarded.
+// MetricRecordsTotal instead, and on `refused`, the records the sink will not
+// store. Dropped records are handed to the optional DeadLetter sink before
+// being discarded.
 //
 // # Durability
 //
-// The default MemoryOutbox is per-pod and non-durable: a crash loses buffered
-// records. Production services should supply the shipped disk-backed
+// The default MemoryOutbox is per-pod and non-durable: a crash or a stop loses
+// buffered records. Production services should supply the shipped disk-backed
 // FileOutbox (or a DB-backed Outbox) via Options, and/or a DeadLetter sink.
 // New logs a warning when the lossy default is used.
 //

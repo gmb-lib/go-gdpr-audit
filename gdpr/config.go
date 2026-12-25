@@ -27,11 +27,14 @@ type Configuration struct {
 	// OutboxCapacity is the maximum number of records the local fallback buffer
 	// holds (env ACCESS_AUDIT_OUTBOX_CAPACITY).
 	OutboxCapacity int `mapstructure:"outbox_capacity" validate:"required,gt=0"`
-	// MaxRetries bounds the background drainer's per-record retry attempts before
-	// it gives up on a buffered record (env ACCESS_AUDIT_MAX_RETRIES).
+	// MaxRetries is not used: a buffered record is retried until the sink takes
+	// it or refuses it as invalid.
+	//
+	// Deprecated: the field and ACCESS_AUDIT_MAX_RETRIES are still accepted and
+	// change nothing.
 	MaxRetries int `mapstructure:"max_retries" validate:"gte=0"`
 	// RetryBackoff is the initial backoff between drain retries; it doubles up to
-	// an internal cap, with jitter (env ACCESS_AUDIT_RETRY_BACKOFF).
+	// five minutes, with jitter (env ACCESS_AUDIT_RETRY_BACKOFF).
 	RetryBackoff time.Duration `mapstructure:"retry_backoff" validate:"required,gt=0"`
 
 	// BreakerThreshold is the number of consecutive synchronous post failures
@@ -52,7 +55,7 @@ const (
 	DefaultTimeout          = 5 * time.Second
 	DefaultOutboxCapacity   = 1024
 	DefaultMaxRetries       = 5
-	DefaultRetryBackoff     = 500 * time.Millisecond
+	DefaultRetryBackoff     = time.Second
 	DefaultBreakerThreshold = 3
 	DefaultBreakerCooldown  = 10 * time.Second
 )
