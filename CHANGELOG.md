@@ -4,6 +4,45 @@ Notable changes to this library, newest first. Versions are git tags; this file 
 for whoever bumps the dependency — what changed, and what it means for code that already
 uses it.
 
+## v1.5.0
+
+**A buffered access record is no longer given up.** No signature changes and nothing to change in code; read what
+behaves differently.
+
+### Changed
+
+- **The drainer retries without limit.** It used to drop a record after `MaxRetries` (5) tries, so a sink outage of a
+  few seconds lost every record buffered in it. `MaxRetries` and `ACCESS_AUDIT_MAX_RETRIES` are still accepted and now
+  do nothing.
+- **The wait between tries starts at 1s (was 500ms) and doubles up to 5 minutes (was 30s).** After a long outage,
+  delivery can start up to 5 minutes after the sink is back. A service that sets `ACCESS_AUDIT_RETRY_BACKOFF` keeps its
+  own first wait.
+- **The outbox now fills during a long outage.** Once it is full, `Record` returns an error for each new record, as
+  before, until there is room. Size the capacity for the outage you want to ride out.
+- **A record the sink refuses as invalid (`400`, `413`, `415`, `422`) is not retried.** One error line with its
+  `event_id` and the status, the new `refused` outcome of `gdpr_audit_records_total`, a call to `DeadLetter`, and with a
+  `FileOutbox` a file in `<spool>/refused/` that you clear yourself. `Record` returns `nil` for it, as it did when it
+  buffered it. The status is read from a `StatusCode() int` method on the `Poster`'s error, or from a text ending in
+  `returned <status>`: check that your `Poster` says it one of these ways.
+- **`Close` and `Flush` no longer drop what the sink does not take.** It stays in the outbox; `Flush` returns an error
+  wrapping the last failure (it returned `nil`) and stops after three failures in a row. What a `MemoryOutbox` still
+  holds after `Close` is lost with the process: it goes to `DeadLetter` and one error line gives the number.
+- **Stopping the drainer cuts short a post in progress.** The record is put back and may be posted again, so the sink
+  must take a repeated `event_id` without storing it twice.
+- **Log lines:** records dropped on a full outbox are reported by their number (at most one line a minute) instead of
+  one warning each; a dropped record is logged at error level (was warning).
+
+- **While records wait for the sink** a line with their number and the oldest one's age is logged at most once every
+  15 minutes, at error level once the oldest is over an hour old.
+
+### Fixed
+
+- A `FileOutbox` removed a spool file it could not read, and lost the record without a line. A file is now removed only
+  after it was read and decoded: an unreadable one stays and is tried again, an undecodable one is moved to
+  `<spool>/refused/`. `Dequeue` returns an error for both (it used to pass over them).
+- Cancelling the drainer's context while the sink was away could keep `Drain` running, taking out and putting back the
+  same records.
+
 ## v1.4.0
 
 **Brings Azugo v0.53** (through go-platform-kit v1.16.0). No source change in this library.

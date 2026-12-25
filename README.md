@@ -21,20 +21,90 @@ injected **`Poster`**, with a local **outbox + retry** for graceful degradation.
 
 | Path | Helpers | On a delivery failure |
 |---|---|---|
-| **Routine** reads | `Record`, `DocumentAccessed`, `IdentityRead`, `DSARReceived`, … | **buffered** to the outbox + retried; the call returns `nil` (degrades gracefully) |
+| **Routine** reads | `Record`, `DocumentAccessed`, `IdentityRead`, `DSARReceived`, … | **buffered** to the outbox and retried until it is stored; the call returns `nil` (degrades gracefully) |
 | **Privileged** / elevated | `RecordPrivileged`, `OperatorAccess`, `Export`, `ErasurePurge`, `DSARFulfilled`, `IdentityDeleted` | **fail-closed**: the call returns an error so the operation can abort |
 
-Every post is bounded by the configured **timeout (enforced per post)**; drain retries use
-**jittered exponential backoff**; and a **circuit breaker** buffers routine records
-immediately while the sink is slow/failing (privileged posts always attempt). Records that
-cannot be persisted or buffered are handed to the optional **`DeadLetter`** sink before
-being dropped. The client copies a record before it buffers or dead-letters it, so an
+Every post is bounded by the configured **timeout (enforced per post)**, and a **circuit
+breaker** buffers routine records immediately while the sink is slow/failing (privileged posts
+always attempt). Records the client gives up on are handed to the optional **`DeadLetter`**
+sink. The client copies a record before it buffers or dead-letters it, so an
 `Outbox` or a `DeadLetter` sink may keep the record as given: no value in it still points
 into the request's buffer, which the server reuses for the next request.
 
+## Retries, refusals and a full buffer
+
+**A buffered record is never given up for the number of tries.** The drainer waits between
+tries: from `ACCESS_AUDIT_RETRY_BACKOFF` (`1s`), doubling up to 5 minutes, jittered over
+[d/2, d], and back to the start once the sink answers. A record that is not taken goes to the
+back of the queue, so while the sink is away there is **one try per wait** however many records
+are buffered, and a record that fails on its own does not keep the others from their turn.
+No answer, a time-out, `401`, `403`, `404`, `408`, `409`, `425`, `429`, any `5xx` and any
+error without a status are all retried.
+
+**A record the sink refuses as invalid** (`400`, `413`, `415`, `422`) can never be stored. It is
+not retried: it is logged once at error level with its `event_id` and the status, counted as
+`refused`, handed to `DeadLetter`, and with a `FileOutbox` kept as a JSON file in the
+`refused/` folder of the spool directory. The client never reads or removes those files, and
+they do not count against the capacity: look at them and clear them yourself. They hold
+personal-data references, like the queue.
+
+The client learns the status from the `Poster`'s error: one with a `StatusCode() int` method,
+or one whose text ends in `returned <status>`, such as
+`fmt.Errorf("access-audit: POST %s returned %d", url, resp.StatusCode)`. Any other error is
+taken as one that may pass, so a `Poster` that words a refusal differently has it retried for
+ever.
+
+**The buffer is bounded** (`ACCESS_AUDIT_OUTBOX_CAPACITY`, or the capacity given to
+`NewFileOutbox`; 1024 by default). When it is full the **new** record is refused: `Record`
+returns an error, the record goes to `DeadLetter`, and error lines say how many were dropped
+(at most one a minute, and one at `Close` for the rest).
+
+**Set the capacity for the outage you want to ride out:** at least the most records your service
+writes in a second, times the seconds the sink may be away. One record a second for four hours is
+14400; the default of 1024 is then full after 17 minutes. `ACCESS_AUDIT_OUTBOX_CAPACITY` sizes the
+default in-memory buffer only; a `FileOutbox` takes the number you pass to `NewFileOutbox`, so pass
+`cfg.OutboxCapacity` there if the setting is to apply. A `FileOutbox` keeps one file for each
+record: allow one filesystem block (typically 4 KiB) and one inode for each.
+
+While records wait for the sink, a line says how many and how old the oldest is, at most once every
+15 minutes: a warning, and an error once the oldest is over an hour old.
+
+## Files the outbox cannot hand out
+
+A spool file is removed only after it was read and decoded.
+
+- One that **cannot be read** (no file descriptor left, a permission, a failing disk) stays where it
+  is. It is logged when the trouble starts, and the drainer waits and tries again as it does for a
+  sink that is away.
+- One that **cannot be decoded** is moved to `refused/` and logged once.
+
+## Sending a refused record again
+
+Remove the cause first (the log line has the status; the file is the record as it was posted). Then
+move the file from `refused/` back into the spool directory, keeping its name, and restart the
+service: the directory is listed only at start. The sink takes a repeated `event_id` once, so a
+record sent twice does no harm.
+
+`refused/` is on the same volume as the queue and nothing limits it. If it fills the volume, new
+records cannot be buffered. Watch its size and clear what you have dealt with.
+
+## Stopping the service
+
+`Close` stops the drainer, cutting short a post in progress, and tries what is buffered once
+more within its context, giving up after three failures in a row.
+
+| Outbox | Records the sink did not take |
+|---|---|
+| `FileOutbox` | **kept** on disk and delivered by the next run over the same directory |
+| `MemoryOutbox` (the default) | **lost** with the process: handed to `DeadLetter`, counted as `dropped`, and logged once with their number |
+| your own | left in it; they survive if it is durable |
+
+A process that is **killed** during a post loses the record being posted, even with a
+`FileOutbox`, and everything in a `MemoryOutbox`.
+
 > **Back-pressure contract.** On a sustained outage the routine path progresses
 > sync → buffered → buffer-full → **error**. Treat routine-record errors as **non-fatal**
-> for the user operation (log + continue) and alert on the `dropped` outcome of
+> for the user operation (log + continue) and alert on the `dropped` and `refused` outcomes of
 > `gdpr_audit_records_total` instead — failing user reads on audit back-pressure inverts
 > the graceful-degradation design.
 
@@ -163,14 +233,14 @@ Bound as a sub-configuration of the consuming service:
 | `ACCESS_AUDIT_SCOPE` | — | OAuth scope for the write call. |
 | `ACCESS_AUDIT_TIMEOUT` | `5s` | Per-post timeout. |
 | `ACCESS_AUDIT_OUTBOX_CAPACITY` | `1024` | Local fallback buffer size. |
-| `ACCESS_AUDIT_MAX_RETRIES` | `5` | Drain retry attempts per buffered record. |
-| `ACCESS_AUDIT_RETRY_BACKOFF` | `500ms` | Initial drain backoff (doubles, capped, jittered). |
+| `ACCESS_AUDIT_MAX_RETRIES` | `5` | Not used: a buffered record is retried until stored or refused. |
+| `ACCESS_AUDIT_RETRY_BACKOFF` | `1s` | First wait between drain tries (doubles up to 5 minutes, jittered). |
 | `ACCESS_AUDIT_BREAKER_THRESHOLD` | `3` | Consecutive failures that trip the breaker (`0` disables). |
 | `ACCESS_AUDIT_BREAKER_COOLDOWN` | `10s` | How long the breaker stays open before re-probing. |
 
 The default `MemoryOutbox` is per-pod and **non-durable**; production services should use
 `gdpr.NewFileOutbox` (shipped, disk-backed, crash-recovering) or a DB-backed `Outbox`, plus
-a `DeadLetter` sink for records dropped after retries.
+a `DeadLetter` sink for records the client gives up on.
 
 ## Develop
 

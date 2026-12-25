@@ -5,12 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"azugo.io/azugo"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/gmb-lib/go-platform-kit/broker"
 	"github.com/gmb-lib/go-platform-kit/observability"
@@ -34,10 +38,26 @@ const (
 	outcomeBuffered     = "buffered"      // sync post failed or breaker open, queued for retry
 	outcomeFailedClosed = "failed_closed" // privileged post failed → caller aborts
 	outcomeDropped      = "dropped"       // not persisted and not buffered (dead-lettered when configured)
+	outcomeRefused      = "refused"       // the sink refused the record as invalid; set aside, never retried
 )
 
 // maxBackoff caps the drainer's exponential backoff.
-const maxBackoff = 30 * time.Second
+const maxBackoff = 5 * time.Minute
+
+// flushGiveUp is how many failures in a row tell Flush the sink is away.
+const flushGiveUp = 3
+
+// fullReportInterval is the least time between two log lines about records
+// dropped because the outbox is full.
+const fullReportInterval = time.Minute
+
+// While the sink is away the records waiting for it are reported at most once
+// per waitingReportInterval, at error level once the oldest of them is older
+// than waitingTooLong.
+const (
+	waitingReportInterval = 15 * time.Minute
+	waitingTooLong        = time.Hour
+)
 
 // MaxAttrValueLen is the maximum length (in runes) of a string attribute value.
 // Longer values are truncated by sanitize — bounded operational metadata
@@ -45,9 +65,10 @@ const maxBackoff = 30 * time.Second
 // is not (see the PII posture in the package documentation).
 const MaxAttrValueLen = 256
 
-// DeadLetterFunc receives a record that the client is about to drop (outbox
-// full, drain retries exhausted, or flush failure) so the service can persist
-// it out-of-band (e.g. to local disk or an ops queue) instead of losing it.
+// DeadLetterFunc receives a record that the client gives up on (the outbox is
+// full or cannot take it, the sink refused it as invalid, or the client is
+// closed with it still in a MemoryOutbox) so the service can persist it
+// out-of-band (e.g. to local disk or an ops queue) instead of losing it.
 // It must not block for long and must not panic.
 type DeadLetterFunc func(rec *broker.Envelope)
 
@@ -72,6 +93,16 @@ type Client struct {
 	draining  bool
 	drainStop context.CancelFunc
 	drainDone chan struct{}
+
+	// wait sleeps between two tries of the drainer; false when ctx ended.
+	wait func(ctx context.Context, d time.Duration) bool
+	// now is the clock the drainer's reports go by.
+	now func() time.Time
+
+	// records dropped on a full outbox and not yet named in a log line
+	fullMu       sync.Mutex
+	fullDropped  int
+	fullReported time.Time
 }
 
 // Options carries optional dependencies for New.
@@ -81,9 +112,9 @@ type Options struct {
 	// crash/redeploy. Production services should supply a durable implementation
 	// (the shipped FileOutbox, or a DB-backed one).
 	Outbox Outbox
-	// DeadLetter, when set, receives every record the client would otherwise
-	// drop (outbox full, drain retries exhausted, flush failure) so it can be
-	// persisted out-of-band. Strongly recommended together with a MemoryOutbox.
+	// DeadLetter, when set, receives every record the client gives up on (see
+	// DeadLetterFunc) so it can be persisted out-of-band. Strongly recommended
+	// together with a MemoryOutbox.
 	DeadLetter DeadLetterFunc
 	// Logger is used for drop/lifecycle warnings. Defaults to a no-op logger.
 	Logger *zap.Logger
@@ -115,7 +146,7 @@ func New(cfg Configuration, poster Poster, opts ...Options) (*Client, error) {
 		log.Warn("gdpr-audit: using the default in-memory outbox — buffered access records will NOT survive a crash/redeploy; supply a durable Outbox (e.g. FileOutbox) or a DeadLetter sink for production")
 	}
 
-	return &Client{cfg: cfg, poster: poster, outbox: outbox, log: log, deadLetter: opt.DeadLetter}, nil
+	return &Client{cfg: cfg, poster: poster, outbox: outbox, log: log, deadLetter: opt.DeadLetter, wait: sleep, now: time.Now}, nil
 }
 
 // Access is the general personal-data-access parameter set. Use it with Record /
@@ -148,7 +179,8 @@ type Access struct {
 // access-audit failure (or while the circuit breaker is open) the record is
 // buffered to the Outbox for background retry and Record returns nil (graceful
 // degradation); it returns an error only when the record is invalid or the
-// buffer is full.
+// buffer is full. A record the sink refuses as invalid is set aside and logged
+// (see Drain), and Record returns nil for it too.
 //
 // Back-pressure contract: callers MUST treat a non-nil error from a routine
 // Record as non-fatal for the user operation (log + continue) — the
@@ -209,6 +241,12 @@ func (c *Client) record(ctx *azugo.Context, ev *broker.Envelope, critical bool) 
 		return fmt.Errorf("gdpr-audit: fail-closed access record not persisted: %w", err)
 	}
 
+	if status, refused := refusal(err); refused {
+		c.refuse(detach(ev), status)
+
+		return nil
+	}
+
 	return c.buffer(ev, err)
 }
 
@@ -221,7 +259,11 @@ func (c *Client) buffer(ev *broker.Envelope, cause error) error {
 	ev = detach(ev)
 
 	if encErr := c.outbox.Enqueue(ev); encErr != nil {
-		c.drop(ev, "outbox full", cause)
+		if errors.Is(encErr, ErrOutboxFull) {
+			c.dropFull(ev)
+		} else {
+			c.drop(ev, "outbox cannot take it", encErr)
+		}
 
 		if cause != nil {
 			return fmt.Errorf("gdpr-audit: access record not persisted and outbox full: %w", errors.Join(cause, encErr))
@@ -231,6 +273,7 @@ func (c *Client) buffer(ev *broker.Envelope, cause error) error {
 	}
 
 	incRecord(outcomeBuffered)
+	c.reportFull(false)
 
 	return nil
 }
@@ -248,13 +291,35 @@ func (c *Client) buffer(ev *broker.Envelope, cause error) error {
 // outcome for an accountability log. Context values remain available to the
 // Poster; the post is always bounded by cfg.Timeout.
 func (c *Client) post(ctx context.Context, rec *broker.Envelope) error {
-	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.Timeout)
+	return c.postWithin(context.WithoutCancel(ctx), rec)
+}
+
+// postWithin is post under a parent whose cancellation ends the attempt. Only a
+// context that is no request's may be given: the drainer's, so that stopping it
+// does not wait out a sink that hangs.
+func (c *Client) postWithin(parent context.Context, rec *broker.Envelope) error {
+	pctx, cancel := context.WithTimeout(parent, c.cfg.Timeout)
 	defer cancel()
 
 	err := c.poster.Post(pctx, rec)
 	c.observe(err)
 
 	return err
+}
+
+// postBy is post that also ends at ctx's deadline, so that a sink that hangs
+// does not outlast the time a shutdown was given.
+func (c *Client) postBy(ctx context.Context, rec *broker.Envelope) error {
+	parent := context.WithoutCancel(ctx)
+
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+
+		parent, cancel = context.WithDeadline(parent, deadline)
+		defer cancel()
+	}
+
+	return c.postWithin(parent, rec)
 }
 
 // observe updates the circuit-breaker state from a post outcome.
@@ -266,7 +331,8 @@ func (c *Client) observe(err error) {
 	c.brMu.Lock()
 	defer c.brMu.Unlock()
 
-	if err == nil {
+	// A refused record is an answer from a sink that works.
+	if _, refused := refusal(err); err == nil || refused {
 		c.fails = 0
 		c.openUntil = time.Time{}
 
@@ -296,10 +362,26 @@ func (c *Client) breakerOpen() bool {
 // Drain delivers buffered records until ctx is cancelled. Run it once in a
 // background goroutine with an application-lifetime context —
 // go client.Drain(appCtx) — never a per-request (pooled) context; prefer
-// stopping it via Close, which also flushes. Each record is retried with jittered exponential backoff
-// up to MaxRetries; a record that still cannot be delivered is dead-lettered
-// (when a DeadLetter sink is configured) and dropped with a warning. A second
-// concurrent Drain call is ignored.
+// stopping it via Close, which also flushes. A second concurrent Drain call is
+// ignored.
+//
+// A record is never given up for the number of tries. One that could not be
+// posted goes to the back of the outbox, and the drainer waits before its next
+// try: from RetryBackoff, doubling up to five minutes, jittered, and back to
+// RetryBackoff once the sink answers. While the sink is away that is one try
+// per wait, whatever the outbox holds; a record that fails on its own does not
+// keep the others from their turn. The records waiting are logged with their
+// number and the age of the oldest, at most once every 15 minutes, at error
+// level once that age is over an hour.
+//
+// A buffered record the outbox cannot hand out is waited for in the same way.
+//
+// A record the sink refuses as invalid (400, 413, 415, 422) can never be
+// stored. It is not retried: it is logged once at error level, kept in the
+// "refused" folder of a FileOutbox, and handed to the DeadLetter sink when one
+// is configured. The client learns the status from an error that has a
+// StatusCode() int method, or whose text ends in "returned <status>"; any
+// other error is taken as one that may pass.
 func (c *Client) Drain(ctx context.Context) {
 	c.lcMu.Lock()
 	if c.draining {
@@ -328,48 +410,247 @@ func (c *Client) Drain(ctx context.Context) {
 		close(done)
 	}()
 
-	for {
-		rec, err := c.outbox.Dequeue(dctx)
-		if err != nil {
-			return
+	c.drain(dctx)
+}
+
+func (c *Client) drain(ctx context.Context) {
+	// held are the records the outbox would not take back. They go in again
+	// as soon as it takes them.
+	var held []*broker.Envelope
+
+	defer func() {
+		for _, rec := range held {
+			if err := c.putBack(rec); err != nil {
+				c.drop(rec, "drain stopped and outbox cannot take it back", err)
+			}
+		}
+	}()
+
+	backoff := c.cfg.RetryBackoff
+
+	// When the oldest record that failed since the sink last answered
+	// happened, and when the waiting was last reported.
+	var oldest, reported time.Time
+
+	handingOutFails := false
+
+	// An outbox may hand out a record although ctx has ended, so ask first.
+	for ctx.Err() == nil {
+		var rec *broker.Envelope
+
+		if len(held) > 0 && c.outbox.Len() == 0 {
+			rec, held = held[0], held[1:]
+		} else {
+			var err error
+
+			rec, err = c.outbox.Dequeue(ctx)
+
+			switch {
+			case err == nil:
+				handingOutFails = false
+
+				for len(held) > 0 && c.putBack(held[0]) == nil {
+					held = held[1:]
+				}
+			case ctx.Err() != nil:
+				return
+			case !c.notHandedOut(err, &handingOutFails):
+				continue
+			case len(held) > 0:
+				rec, held = held[0], held[1:]
+			default:
+				if !c.wait(ctx, backoff) {
+					return
+				}
+
+				backoff = min(backoff*2, maxBackoff)
+
+				continue
+			}
 		}
 
-		c.deliver(dctx, rec)
+		err := c.postWithin(ctx, rec)
+		status, refused := refusal(err)
+
+		switch {
+		case err == nil:
+			incRecord(outcomePosted)
+			c.reportFull(false)
+		case refused:
+			c.refuse(rec, status)
+		default:
+			if backErr := c.putBack(rec); backErr != nil {
+				if len(held) == 0 && !errors.Is(backErr, ErrOutboxFull) {
+					c.log.Warn("gdpr-audit: the outbox cannot take a record back; it is held in memory", zap.Error(backErr))
+				}
+
+				held = append(held, rec)
+			}
+
+			if ctx.Err() != nil {
+				return
+			}
+
+			if !rec.OccurredAt.IsZero() && (oldest.IsZero() || rec.OccurredAt.Before(oldest)) {
+				oldest = rec.OccurredAt
+			}
+
+			if now := c.now(); now.Sub(reported) >= waitingReportInterval {
+				reported = now
+				c.reportWaiting(rec, status, c.outbox.Len()+len(held), oldest, now)
+			}
+
+			if !c.wait(ctx, backoff) {
+				return
+			}
+
+			backoff = min(backoff*2, maxBackoff)
+
+			continue
+		}
+
+		backoff, oldest = c.cfg.RetryBackoff, time.Time{}
 	}
 }
 
-// deliver retries a single buffered record with capped, jittered exponential
-// backoff. If ctx is cancelled mid-retry the record is re-buffered so a
-// subsequent Flush/Close can still deliver it.
-func (c *Client) deliver(ctx context.Context, rec *broker.Envelope) {
-	backoff := c.cfg.RetryBackoff
+// reportWaiting says how many records wait for the sink; at error level once
+// the oldest of them is over an hour old.
+func (c *Client) reportWaiting(rec *broker.Envelope, status, count int, oldest, now time.Time) {
+	var age time.Duration
+	if !oldest.IsZero() {
+		age = now.Sub(oldest).Truncate(time.Second)
+	}
 
-	for attempt := 0; ; attempt++ {
-		if err := c.post(ctx, rec); err == nil {
-			incRecord(outcomePosted)
+	level := zapcore.WarnLevel
+	if age > waitingTooLong {
+		level = zapcore.ErrorLevel
+	}
 
-			return
+	c.log.Log(level, "gdpr-audit: access records are waiting; they are kept and tried again",
+		zap.Int("count", count),
+		zap.Duration("oldest_age", age),
+		zap.String("event_id", rec.EventID),
+		zap.Int("status", status),
+	)
+}
+
+// notHandedOut logs why the outbox handed out no record, and reports whether
+// the drainer should wait before it asks again. failing is set while an outbox
+// that is not a FileOutbox keeps failing, so that it is logged once.
+func (c *Client) notHandedOut(err error, failing *bool) bool {
+	var spool *spoolError
+
+	switch {
+	case !errors.As(err, &spool):
+		if !*failing {
+			c.log.Error("gdpr-audit: the outbox cannot hand out a record; it is asked again", zap.Error(err))
 		}
 
-		if attempt >= c.cfg.MaxRetries {
-			c.drop(rec, "drain retries exhausted", nil)
+		*failing = true
+	case spool.setAside:
+		incRecord(outcomeRefused)
+		c.log.Error("gdpr-audit: a buffered access record cannot be decoded; it was moved to the refused folder",
+			zap.String("file", spool.file), zap.Error(spool.err))
 
-			return
-		}
+		return false
+	case spool.first:
+		c.log.Error("gdpr-audit: a buffered access record cannot be read; it stays on disk and is tried again",
+			zap.String("file", spool.file), zap.Error(spool.err))
+	}
 
-		select {
-		case <-ctx.Done():
-			if err := c.outbox.Enqueue(rec); err != nil {
-				c.drop(rec, "drain cancelled and outbox full", err)
-			}
+	return true
+}
 
-			return
-		case <-time.After(jitter(backoff)):
-		}
+// restorer is an outbox that takes back a record it handed out even when newer
+// ones have filled it since.
+type restorer interface {
+	restore(rec *broker.Envelope) error
+}
 
-		if backoff < maxBackoff {
-			backoff *= 2
-		}
+// putBack returns a record that is still to be delivered to the outbox.
+func (c *Client) putBack(rec *broker.Envelope) error {
+	if r, ok := c.outbox.(restorer); ok {
+		return r.restore(rec)
+	}
+
+	return c.outbox.Enqueue(rec)
+}
+
+// sleep waits for d, jittered; false when ctx ended first.
+func sleep(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(jitter(d))
+	defer t.Stop()
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// returnedStatus reads the status off an error text such as
+// "POST https://sink/v1/access-records returned 422". A refusal by a token
+// endpoint worded otherwise is about the service's own standing, not about the
+// record, and does not match.
+var returnedStatus = regexp.MustCompile(`\breturned ([0-9]{3})$`)
+
+// refusal reports the status a failed post carries (0 for none), and whether it
+// says the record itself is invalid, so that no later try can store it.
+func refusal(err error) (int, bool) {
+	if err == nil {
+		return 0, false
+	}
+
+	var (
+		status int
+		coded  interface{ StatusCode() int }
+	)
+
+	if errors.As(err, &coded) {
+		status = coded.StatusCode()
+	} else if m := returnedStatus.FindStringSubmatch(err.Error()); m != nil {
+		status, _ = strconv.Atoi(m[1])
+	}
+
+	switch status {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge,
+		http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
+		return status, true
+	}
+
+	return status, false
+}
+
+// setAsider is an outbox with a durable place for refused records, apart from
+// the queue.
+type setAsider interface {
+	setAside(rec *broker.Envelope) error
+}
+
+// refuse sets aside a record the sink will never store, and says so once.
+func (c *Client) refuse(rec *broker.Envelope, status int) {
+	incRecord(outcomeRefused)
+
+	var (
+		kept    bool
+		keepErr error
+	)
+
+	if s, ok := c.outbox.(setAsider); ok {
+		keepErr = s.setAside(rec)
+		kept = keepErr == nil
+	}
+
+	c.log.Error("gdpr-audit: access record refused as invalid; it will not be retried",
+		zap.String("event_id", rec.EventID),
+		zap.Int("status", status),
+		zap.Bool("set_aside_on_disk", kept),
+		zap.Error(keepErr),
+	)
+
+	if c.deadLetter != nil {
+		c.deadLetter(rec)
 	}
 }
 
@@ -385,11 +666,17 @@ func jitter(d time.Duration) time.Duration {
 	return half + rand.N(half+1)
 }
 
-// Flush synchronously delivers every currently-buffered record, best-effort,
-// for graceful shutdown. Prefer Close, which stops the drainer first so the
-// two do not both consume the Outbox.
+// Flush synchronously tries every currently-buffered record once, for graceful
+// shutdown. A record that is not taken stays in the outbox, and after three
+// such failures in a row Flush stops: the sink is away. The error then wraps
+// the last failure. Prefer Close, which stops the drainer first so the two do
+// not both consume the Outbox.
 func (c *Client) Flush(ctx context.Context) error {
-	for c.outbox.Len() > 0 {
+	var last error
+
+	handingOutFails := false
+
+	for n, failed := c.outbox.Len(), 0; n > 0 && failed < flushGiveUp && c.outbox.Len() > 0; n-- {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -398,12 +685,42 @@ func (c *Client) Flush(ctx context.Context) error {
 
 		rec, err := c.outbox.Dequeue(ctx)
 		if err != nil {
-			return err
+			if ctx.Err() != nil {
+				return err
+			}
+
+			if c.notHandedOut(err, &handingOutFails) {
+				last = err
+				failed++
+			}
+
+			continue
 		}
 
-		if err := c.post(ctx, rec); err != nil {
-			c.drop(rec, "flush failed", err)
+		err = c.postBy(ctx, rec)
+		status, refused := refusal(err)
+
+		switch {
+		case err == nil:
+			incRecord(outcomePosted)
+
+			failed = 0
+		case refused:
+			c.refuse(rec, status)
+
+			failed = 0
+		default:
+			last = err
+			failed++
+
+			if backErr := c.putBack(rec); backErr != nil {
+				c.drop(rec, "flush failed and outbox cannot take it back", backErr)
+			}
 		}
+	}
+
+	if last != nil {
+		return fmt.Errorf("gdpr-audit: flush: access records not delivered: %w", last)
 	}
 
 	return nil
@@ -412,6 +729,11 @@ func (c *Client) Flush(ctx context.Context) error {
 // Close stops the background drainer (if running), waits for it to exit, and
 // then flushes the outbox — the single shutdown call that replaces the manual
 // "cancel Drain, then Flush" ordering. It is bounded by ctx.
+//
+// What the sink did not take stays in the outbox, which keeps it for the next
+// run when it is durable. A MemoryOutbox ends with the process, so what it
+// still holds is handed to the DeadLetter sink, counted as dropped and logged
+// with its number.
 func (c *Client) Close(ctx context.Context) error {
 	c.lcMu.Lock()
 	stop, done := c.drainStop, c.drainDone
@@ -423,18 +745,59 @@ func (c *Client) Close(ctx context.Context) error {
 		select {
 		case <-done:
 		case <-ctx.Done():
+			c.abandon()
+
 			return ctx.Err()
 		}
 	}
 
-	return c.Flush(ctx)
+	err := c.Flush(ctx)
+	c.abandon()
+
+	return err
+}
+
+// abandon accounts for the records still buffered as the client closes.
+func (c *Client) abandon() {
+	c.reportFull(true)
+
+	mem, ok := c.outbox.(*MemoryOutbox)
+	if !ok {
+		if n := c.outbox.Len(); n > 0 {
+			c.log.Warn("gdpr-audit: closed with access records still in the outbox", zap.Int("count", n))
+		}
+
+		return
+	}
+
+	lost := 0
+
+	for {
+		select {
+		case rec := <-mem.ch:
+			lost++
+
+			incRecord(outcomeDropped)
+
+			if c.deadLetter != nil {
+				c.deadLetter(rec)
+			}
+		default:
+			if lost > 0 {
+				c.log.Error("gdpr-audit: closed with access records in the in-memory outbox; only a dead-letter sink can have kept them",
+					zap.Int("count", lost), zap.Bool("dead_letter", c.deadLetter != nil))
+			}
+
+			return
+		}
+	}
 }
 
 // drop counts, logs and (when configured) dead-letters a record that could not
 // be persisted or buffered.
 func (c *Client) drop(rec *broker.Envelope, reason string, err error) {
 	incRecord(outcomeDropped)
-	c.log.Warn("gdpr-audit: dropping access record",
+	c.log.Error("gdpr-audit: dropping access record",
 		zap.String("reason", reason),
 		zap.String("event_id", rec.EventID),
 		zap.String("event_type", rec.EventType),
@@ -444,6 +807,36 @@ func (c *Client) drop(rec *broker.Envelope, reason string, err error) {
 	if c.deadLetter != nil {
 		c.deadLetter(rec)
 	}
+}
+
+// dropFull is drop for a full outbox. An outage fills it and then costs every
+// further record, so these are logged by their number, not one by one.
+func (c *Client) dropFull(rec *broker.Envelope) {
+	incRecord(outcomeDropped)
+
+	c.fullMu.Lock()
+	c.fullDropped++
+	c.fullMu.Unlock()
+
+	c.reportFull(false)
+
+	if c.deadLetter != nil {
+		c.deadLetter(rec)
+	}
+}
+
+// reportFull logs how many records a full outbox has cost since the last such
+// line, at most once per fullReportInterval unless now is set.
+func (c *Client) reportFull(now bool) {
+	c.fullMu.Lock()
+	defer c.fullMu.Unlock()
+
+	if c.fullDropped == 0 || (!now && time.Since(c.fullReported) < fullReportInterval) {
+		return
+	}
+
+	c.log.Error("gdpr-audit: outbox full; access records dropped", zap.Int("count", c.fullDropped))
+	c.fullDropped, c.fullReported = 0, time.Now()
 }
 
 // build assembles a GDPR-audit access envelope from the general parameter set.

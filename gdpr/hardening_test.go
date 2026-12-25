@@ -3,7 +3,6 @@ package gdpr_test
 import (
 	"context"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -120,51 +119,6 @@ func TestClose_StopsDrainAndFlushes(t *testing.T) {
 	qt.Assert(t, qt.IsNil(client.Close(ctx)))
 	qt.Check(t, qt.Equals(ob.Len(), 0))
 	qt.Check(t, qt.Equals(len(p.accepted()), 1))
-}
-
-func TestDeadLetter_ReceivesDropAfterRetriesExhausted(t *testing.T) {
-	cfg := testConfig()
-	cfg.MaxRetries = 1
-	cfg.RetryBackoff = time.Millisecond
-
-	var (
-		mu   sync.Mutex
-		dead []*broker.Envelope
-	)
-
-	done := make(chan struct{})
-
-	p := &fakePoster{alwaysFail: true}
-	client, err := gdpr.New(cfg, p, gdpr.Options{
-		Outbox: gdpr.NewMemoryOutbox(16),
-		DeadLetter: func(rec *broker.Envelope) {
-			mu.Lock()
-			dead = append(dead, rec)
-			mu.Unlock()
-			close(done)
-		},
-	})
-	qt.Assert(t, qt.IsNil(err))
-
-	withCtx(t, func(ctx *azugo.Context) {
-		qt.Check(t, qt.IsNil(client.Record(ctx, gdpr.EventDocumentAccess, routineAccess())))
-	})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	go client.Drain(ctx)
-
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("dropped record never reached the dead-letter sink")
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	qt.Assert(t, qt.Equals(len(dead), 1))
-	qt.Check(t, qt.Equals(dead[0].EventType, gdpr.EventDocumentAccess))
 }
 
 func TestSanitize_CapsLongAttributeValues(t *testing.T) {
