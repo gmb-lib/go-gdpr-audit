@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"azugo.io/azugo"
@@ -47,6 +48,15 @@ const maxBackoff = 5 * time.Minute
 // flushGiveUp is how many failures in a row tell Flush the sink is away.
 const flushGiveUp = 3
 
+// closeGrace is how long Close waits for a stopped drainer once its context has
+// ended: for the post in progress to give up and the outbox to have the record
+// back, with the disk syncs that takes.
+const closeGrace = 500 * time.Millisecond
+
+// flushRecheck is how often Flush, waiting for the drainer to leave the outbox,
+// looks whether anything is still in it.
+const flushRecheck = 10 * time.Millisecond
+
 // fullReportInterval is the least time between two log lines about records
 // dropped because the outbox is full.
 const fullReportInterval = time.Minute
@@ -66,8 +76,9 @@ const (
 const MaxAttrValueLen = 256
 
 // DeadLetterFunc receives a record that the client gives up on (the outbox is
-// full or cannot take it, the sink refused it as invalid, or the client is
-// closed with it still in a MemoryOutbox) so the service can persist it
+// full or cannot take it, the sink refused it as invalid, the client is closed
+// with it still in a MemoryOutbox, or it could not be posted once Close had
+// begun and the outbox ends with the process) so the service can persist it
 // out-of-band (e.g. to local disk or an ops queue) instead of losing it.
 // It must not block for long and must not panic.
 type DeadLetterFunc func(rec *broker.Envelope)
@@ -87,6 +98,20 @@ type Client struct {
 	brMu      sync.Mutex
 	fails     int
 	openUntil time.Time
+
+	// closing: Close has begun.
+	closing atomic.Bool
+
+	// For an outbox that ends with the process only: held for reading around a
+	// look at closing or emptied and the Enqueue that follows it, and for writing
+	// to set them, so that no record goes into the outbox after the last one who
+	// would empty it. Never held while the sink is waited for.
+	closeMu sync.RWMutex
+	emptied bool // Close has emptied a MemoryOutbox
+
+	// reading is held by the one consumer in the outbox, the drainer or a flush,
+	// so that two never wait for one record.
+	reading chan struct{}
 
 	// drain lifecycle (owned by Drain / Close)
 	lcMu      sync.Mutex
@@ -146,7 +171,7 @@ func New(cfg Configuration, poster Poster, opts ...Options) (*Client, error) {
 		log.Warn("gdpr-audit: using the default in-memory outbox — buffered access records will NOT survive a crash/redeploy; supply a durable Outbox (e.g. FileOutbox) or a DeadLetter sink for production")
 	}
 
-	return &Client{cfg: cfg, poster: poster, outbox: outbox, log: log, deadLetter: opt.DeadLetter, wait: sleep, now: time.Now}, nil
+	return &Client{cfg: cfg, poster: poster, outbox: outbox, log: log, deadLetter: opt.DeadLetter, wait: sleep, now: time.Now, reading: make(chan struct{}, 1)}, nil
 }
 
 // Access is the general personal-data-access parameter set. Use it with Record /
@@ -182,6 +207,12 @@ type Access struct {
 // buffer is full. A record the sink refuses as invalid is set aside and logged
 // (see Drain), and Record returns nil for it too.
 //
+// Once Close has begun, a DurableOutbox (such as FileOutbox) is given the record
+// at once, without a post, and the next run sends it. With any other outbox, the
+// default among them, the record is posted at once, breaker or not, and when that
+// fails Record answers an error that wraps ErrClosed and hands the record to
+// DeadLetter.
+//
 // Back-pressure contract: callers MUST treat a non-nil error from a routine
 // Record as non-fatal for the user operation (log + continue) — the
 // progression on a sustained sink outage is sync → buffered → buffer-full →
@@ -197,7 +228,8 @@ func (c *Client) Record(ctx *azugo.Context, eventType string, a Access) error {
 // abort the operation. Use it for operator/break-glass access, exports, erasure
 // and DSAR fulfilment — accountability is not optional for these. Privileged
 // records always attempt the synchronous post, even while the circuit breaker
-// is open.
+// is open. Close changes nothing for them: a privileged record is never buffered
+// or handed to DeadLetter, before it or after.
 func (c *Client) RecordPrivileged(ctx *azugo.Context, eventType string, a Access) error {
 	return c.record(ctx, build(eventType, a), true)
 }
@@ -222,10 +254,20 @@ func (c *Client) record(ctx *azugo.Context, ev *broker.Envelope, critical bool) 
 		return err
 	}
 
+	// Once Close has begun the process may end during a post, so a routine record
+	// goes first to an outbox that outlives it. One it cannot take is posted.
+	if !critical && c.closing.Load() && c.durable() {
+		if err := c.outbox.Enqueue(detach(ev)); err == nil {
+			incRecord(outcomeBuffered)
+
+			return nil
+		}
+	}
+
 	// Breaker open: skip the synchronous attempt to protect interactive
 	// latency; buffer immediately. Privileged records always attempt.
 	if !critical && c.breakerOpen() {
-		return c.buffer(ev, nil)
+		return c.bufferOrDeliver(ctx, ev, nil)
 	}
 
 	err := c.post(ctx, ev)
@@ -247,7 +289,22 @@ func (c *Client) record(ctx *azugo.Context, ev *broker.Envelope, critical bool) 
 		return nil
 	}
 
-	return c.buffer(ev, err)
+	return c.bufferOrDeliver(ctx, ev, err)
+}
+
+// errOutboxClosed says that buffer did not use the outbox, see enqueue.
+var errOutboxClosed = errors.New("gdpr-audit: the outbox takes nothing more")
+
+// bufferOrDeliver buffers a routine record, or delivers it itself when the
+// outbox takes nothing more. cause is why the post failed, nil when the record
+// was not posted.
+func (c *Client) bufferOrDeliver(ctx context.Context, ev *broker.Envelope, cause error) error {
+	err := c.buffer(ev, cause)
+	if errors.Is(err, errOutboxClosed) {
+		return c.deliverClosing(ctx, detach(ev), cause)
+	}
+
+	return err
 }
 
 // buffer enqueues a routine record for background delivery; on a full outbox it
@@ -258,7 +315,12 @@ func (c *Client) buffer(ev *broker.Envelope, cause error) error {
 	// sink, so it must not share the request's buffer (see detach).
 	ev = detach(ev)
 
-	if encErr := c.outbox.Enqueue(ev); encErr != nil {
+	refused, encErr := c.enqueue(ev)
+	if refused {
+		return errOutboxClosed
+	}
+
+	if encErr != nil {
 		if errors.Is(encErr, ErrOutboxFull) {
 			c.dropFull(ev)
 		} else {
@@ -276,6 +338,56 @@ func (c *Client) buffer(ev *broker.Envelope, cause error) error {
 	c.reportFull(false)
 
 	return nil
+}
+
+// durable reports whether what the outbox holds outlives the process.
+func (c *Client) durable() bool {
+	d, ok := c.outbox.(DurableOutbox)
+
+	return ok && d.Durable()
+}
+
+// enqueue puts rec into the outbox. An outbox that ends with the process takes
+// nothing once Close has begun, since nothing may drain it any more; refused is
+// then true.
+func (c *Client) enqueue(rec *broker.Envelope) (refused bool, err error) {
+	if c.durable() {
+		return false, c.outbox.Enqueue(rec)
+	}
+
+	c.closeMu.RLock()
+	defer c.closeMu.RUnlock()
+
+	if c.closing.Load() {
+		return true, nil
+	}
+
+	return false, c.outbox.Enqueue(rec)
+}
+
+// deliverClosing delivers a routine record that an outbox ending with the
+// process no longer takes: posted now unless cause says it just failed, and
+// otherwise told to the caller and the dead-letter sink.
+func (c *Client) deliverClosing(ctx context.Context, rec *broker.Envelope, cause error) error {
+	if cause == nil {
+		cause = c.post(ctx, rec)
+		if cause == nil {
+			incRecord(outcomePosted)
+
+			return nil
+		}
+
+		if status, refused := refusal(cause); refused {
+			c.refuse(rec, status)
+
+			return nil
+		}
+	}
+
+	err := errors.Join(ErrClosed, cause)
+	c.drop(rec, "the client is closed and the post failed", err)
+
+	return fmt.Errorf("gdpr-audit: access record not persisted: %w", err)
 }
 
 // post delivers one record through the Poster, bounded by cfg.Timeout (the
@@ -382,8 +494,18 @@ func (c *Client) breakerOpen() bool {
 // is configured. The client learns the status from an error that has a
 // StatusCode() int method, or whose text ends in "returned <status>"; any
 // other error is taken as one that may pass.
+//
+// A Drain called once Close has begun returns at once.
 func (c *Client) Drain(ctx context.Context) {
 	c.lcMu.Lock()
+	// Looked at under lcMu: Close sets closing before it looks for a drainer to
+	// stop, so it either stops this one or this one sees it.
+	if c.closing.Load() {
+		c.lcMu.Unlock()
+
+		return
+	}
+
 	if c.draining {
 		c.lcMu.Unlock()
 		c.log.Warn("gdpr-audit: Drain already running; ignoring duplicate call")
@@ -443,7 +565,7 @@ func (c *Client) drain(ctx context.Context) {
 		} else {
 			var err error
 
-			rec, err = c.outbox.Dequeue(ctx)
+			rec, err = c.dequeue(ctx)
 
 			switch {
 			case err == nil:
@@ -480,7 +602,7 @@ func (c *Client) drain(ctx context.Context) {
 			c.refuse(rec, status)
 		default:
 			if backErr := c.putBack(rec); backErr != nil {
-				if len(held) == 0 && !errors.Is(backErr, ErrOutboxFull) {
+				if len(held) == 0 && !errors.Is(backErr, ErrOutboxFull) && !errors.Is(backErr, ErrClosed) {
 					c.log.Warn("gdpr-audit: the outbox cannot take a record back; it is held in memory", zap.Error(backErr))
 				}
 
@@ -567,8 +689,57 @@ type restorer interface {
 	restore(rec *broker.Envelope) error
 }
 
-// putBack returns a record that is still to be delivered to the outbox.
+// dequeue is the drainer's Dequeue, as the outbox's one consumer.
+func (c *Client) dequeue(ctx context.Context) (*broker.Envelope, error) {
+	select {
+	case c.reading <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	defer func() { <-c.reading }()
+
+	return c.outbox.Dequeue(ctx)
+}
+
+// take is Flush's Dequeue, as the outbox's one consumer. It does not wait for a
+// record that another consumer has had: ok is false when the outbox holds none.
+func (c *Client) take(ctx context.Context) (rec *broker.Envelope, ok bool, err error) {
+	for {
+		select {
+		case c.reading <- struct{}{}:
+			defer func() { <-c.reading }()
+
+			if c.outbox.Len() == 0 {
+				return nil, false, nil
+			}
+
+			rec, err = c.outbox.Dequeue(ctx)
+
+			return rec, true, err
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		case <-time.After(flushRecheck):
+			if c.outbox.Len() == 0 {
+				return nil, false, nil
+			}
+		}
+	}
+}
+
+// putBack returns a record that is still to be delivered to the outbox. A
+// MemoryOutbox that Close has emptied takes nothing back, and putBack answers
+// ErrClosed.
 func (c *Client) putBack(rec *broker.Envelope) error {
+	if _, mem := c.outbox.(*MemoryOutbox); mem {
+		c.closeMu.RLock()
+		defer c.closeMu.RUnlock()
+
+		if c.emptied {
+			return ErrClosed
+		}
+	}
+
 	if r, ok := c.outbox.(restorer); ok {
 		return r.restore(rec)
 	}
@@ -683,7 +854,15 @@ func (c *Client) Flush(ctx context.Context) error {
 		default:
 		}
 
-		rec, err := c.outbox.Dequeue(ctx)
+		rec, ok, err := c.take(ctx)
+		if !ok {
+			if err != nil {
+				return err
+			}
+
+			break
+		}
+
 		if err != nil {
 			if ctx.Err() != nil {
 				return err
@@ -728,13 +907,33 @@ func (c *Client) Flush(ctx context.Context) error {
 
 // Close stops the background drainer (if running), waits for it to exit, and
 // then flushes the outbox — the single shutdown call that replaces the manual
-// "cancel Drain, then Flush" ordering. It is bounded by ctx.
+// "cancel Drain, then Flush" ordering.
+//
+// ctx bounds the waiting for the drainer and the sink. Once it has ended, Close
+// still waits up to 500 ms for the drainer to put back the record it holds.
+// Calls of the outbox and of DeadLetter are not cut short, and with an outbox
+// that is not a DurableOutbox Close also waits for the Enqueue calls Record has
+// under way.
+//
+// Record may still be called (see Record): a DurableOutbox goes on taking
+// records, and with any other outbox Record posts them itself. Close does not
+// wait for those posts.
 //
 // What the sink did not take stays in the outbox, which keeps it for the next
 // run when it is durable. A MemoryOutbox ends with the process, so what it
 // still holds is handed to the DeadLetter sink, counted as dropped and logged
 // with its number.
 func (c *Client) Close(ctx context.Context) error {
+	if c.durable() {
+		c.closing.Store(true)
+	} else {
+		// Waits for the records on their way into the outbox, which Flush then
+		// sends.
+		c.closeMu.Lock()
+		c.closing.Store(true)
+		c.closeMu.Unlock()
+	}
+
 	c.lcMu.Lock()
 	stop, done := c.drainStop, c.drainDone
 	c.lcMu.Unlock()
@@ -745,6 +944,13 @@ func (c *Client) Close(ctx context.Context) error {
 		select {
 		case <-done:
 		case <-ctx.Done():
+			// The stopped drainer still has to give up its post and put the
+			// record back; leaving before that would lose it.
+			select {
+			case <-done:
+			case <-time.After(closeGrace):
+			}
+
 			c.abandon()
 
 			return ctx.Err()
@@ -770,25 +976,39 @@ func (c *Client) abandon() {
 		return
 	}
 
-	lost := 0
+	lost := c.empty(mem)
+	for _, rec := range lost {
+		incRecord(outcomeDropped)
+
+		if c.deadLetter != nil {
+			c.deadLetter(rec)
+		}
+	}
+
+	if len(lost) > 0 {
+		c.log.Error("gdpr-audit: closed with access records in the in-memory outbox; only a dead-letter sink can have kept them",
+			zap.Int("count", len(lost)), zap.Bool("dead_letter", c.deadLetter != nil))
+	}
+}
+
+// empty takes everything out of mem and closes it to records put back. It takes
+// them as the outbox's one consumer: a flush under way must not wait for one.
+func (c *Client) empty(mem *MemoryOutbox) []*broker.Envelope {
+	c.reading <- struct{}{}
+	defer func() { <-c.reading }()
+
+	c.closeMu.Lock()
+	c.emptied = true
+	c.closeMu.Unlock()
+
+	var recs []*broker.Envelope
 
 	for {
 		select {
 		case rec := <-mem.ch:
-			lost++
-
-			incRecord(outcomeDropped)
-
-			if c.deadLetter != nil {
-				c.deadLetter(rec)
-			}
+			recs = append(recs, rec)
 		default:
-			if lost > 0 {
-				c.log.Error("gdpr-audit: closed with access records in the in-memory outbox; only a dead-letter sink can have kept them",
-					zap.Int("count", lost), zap.Bool("dead_letter", c.deadLetter != nil))
-			}
-
-			return
+			return recs
 		}
 	}
 }
@@ -818,7 +1038,8 @@ func (c *Client) dropFull(rec *broker.Envelope) {
 	c.fullDropped++
 	c.fullMu.Unlock()
 
-	c.reportFull(false)
+	// Once Close has begun there may be no later line: say it now.
+	c.reportFull(c.closing.Load())
 
 	if c.deadLetter != nil {
 		c.deadLetter(rec)
