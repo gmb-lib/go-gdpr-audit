@@ -91,13 +91,30 @@ records cannot be buffered. Watch its size and clear what you have dealt with.
 ## Stopping the service
 
 `Close` stops the drainer, cutting short a post in progress, and tries what is buffered once
-more within its context, giving up after three failures in a row.
+more within its context, giving up after three failures in a row. When the context ends while
+the drainer still holds a record, `Close` waits up to half a second more for it to be put back.
+A `Drain` called once `Close` has begun returns at once.
+
+**A record given once `Close` has begun:**
+
+| Record | Outbox that says it is durable (`FileOutbox`) | Any other outbox, the default among them |
+|---|---|---|
+| routine | kept in the outbox at once, without a post, and sent by the next run; posted when the outbox cannot take it | posted at once, breaker or not; when that fails, `Record` returns an error wrapping `ErrClosed` and the record goes to `DeadLetter` |
+| privileged | as at any other time: posted, or `RecordPrivileged` returns an error; never buffered, never dead-lettered | the same |
+
+An outbox of your own says it is durable by implementing `gdpr.DurableOutbox`
+(`Durable() bool`); without that it is treated as ending with the process.
+
+A `FileOutbox` has a record synced to disk, and its folder too, before it says it has taken it.
+Windows, and a file system that cannot sync a folder, give the file sync only. A removal is not
+synced, so after a power cut a record may be sent again; the sink takes a repeated `event_id`
+once.
 
 | Outbox | Records the sink did not take |
 |---|---|
 | `FileOutbox` | **kept** on disk and delivered by the next run over the same directory |
 | `MemoryOutbox` (the default) | **lost** with the process: handed to `DeadLetter`, counted as `dropped`, and logged once with their number |
-| your own | left in it; they survive if it is durable |
+| your own | left in it; they survive if it is durable (say so with `Durable() bool`, see below) |
 
 A process that is **killed** during a post loses the record being posted, even with a
 `FileOutbox`, and everything in a `MemoryOutbox`.
@@ -181,8 +198,17 @@ if err := client.OperatorAccess(ctx, gdpr.Operator{
 ### Implementing the Poster
 
 `Poster.Post(ctx context.Context, rec *broker.Envelope) error` is the authenticated POST to
-`access-audit`. The request path receives the request's `*azugo.Context`; drained records
-are posted with a background context. A typical adapter over `go-authbyte`:
+`access-audit`. There is one road through it: `Post` is always given a plain context, never
+the request's `*azugo.Context`, also while a request runs, so a type assertion for that never
+succeeds.
+
+| The record is posted | What the context carries |
+|---|---|
+| in the request, by `Record` or `RecordPrivileged` | the timeout; the request's values (correlation id, trace span), readable until the record call returns; not the request's cancellation |
+| by the drainer or `Close`, out of the outbox | the timeout; no request's values — the correlation id is in `rec.CorrelationID` |
+
+Do not keep the context after `Post` returns, and end the call when it ends: the client's
+time limits work only then. A typical adapter over `go-authbyte`:
 
 ```go
 type accessAuditPoster struct {
@@ -192,13 +218,24 @@ type accessAuditPoster struct {
 
 func (p accessAuditPoster) Post(ctx context.Context, rec *broker.Envelope) error {
     url := strings.TrimSuffix(p.cfg.Endpoint, "/") + "/v1/access-records"
-    // Request path: reuse go-authbyte's DPoP-bound, service-token POST.
-    if ac, ok := ctx.(*azugo.Context); ok {
-        return p.auth.PostJSON(ac, p.cfg.Audience, p.cfg.Scope, url, rec, nil)
+
+    body, err := json.Marshal(rec)
+    if err != nil {
+        return err
     }
-    // Background drain: acquire a service token with the plain context and POST.
-    // (token := p.auth.AcquireServiceToken(ctx, p.cfg.Audience, p.cfg.Scope) …)
-    return p.postBackground(ctx, url, rec)
+
+    // A DPoP-bound, service-token POST that takes a plain context.
+    resp, err := p.auth.DoService(ctx, p.cfg.Audience, p.cfg.Scope, http.MethodPost, url, nil, body)
+    if err != nil {
+        return err
+    }
+
+    if resp.StatusCode/100 != 2 {
+        // "returned <status>" is how the client sees a record the sink refuses.
+        return fmt.Errorf("access-audit: POST %s returned %d", url, resp.StatusCode)
+    }
+
+    return nil
 }
 ```
 

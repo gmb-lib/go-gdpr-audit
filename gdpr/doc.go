@@ -43,14 +43,18 @@
 // The default MemoryOutbox is per-pod and non-durable: a crash or a stop loses
 // buffered records. Production services should supply the shipped disk-backed
 // FileOutbox (or a DB-backed Outbox) via Options, and/or a DeadLetter sink.
-// New logs a warning when the lossy default is used.
+// New logs a warning when the lossy default is used. An outbox says that it is
+// durable by implementing DurableOutbox.
 //
 // # Lifecycle
 //
 // Run the drainer once in the background (go client.Drain(appCtx)) and call
 // client.Close(ctx) on shutdown — Close stops the drainer, waits for it, and
 // flushes the outbox in the correct order, replacing the error-prone manual
-// "cancel Drain, then Flush" sequence.
+// "cancel Drain, then Flush" sequence. A routine record given once Close has
+// begun is kept by a DurableOutbox as at any other time; with any other outbox it
+// is posted at once, and when that fails Record returns an error wrapping
+// ErrClosed. A privileged record is posted or refused, as always.
 //
 // # PII posture
 //

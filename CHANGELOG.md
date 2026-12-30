@@ -4,6 +4,46 @@ Notable changes to this library, newest first. Versions are git tags; this file 
 for whoever bumps the dependency — what changed, and what it means for code that already
 uses it.
 
+## v1.6.0
+
+**A record given while the service stops, or kept in a `FileOutbox` through a power cut, is no longer lost without a
+word.** No existing signature changes. Two things to look at: an outbox of your own, and your `Poster`.
+
+### What to do
+
+- **If you pass an outbox of your own that is durable**, add `Durable() bool` returning `true`. Without it the client
+  treats it as ending with the process: records given once `Close` has begun are posted at once and not put into it.
+- **Remove the `ctx.(*azugo.Context)` branch from your `Poster`, if it has one.** It never runs: `Post` has always been
+  given a plain context. The other road, the one that runs, is the only one needed. The README and the comment on
+  `Poster` showed the branch; both now show the one road. Nothing behaves differently when you remove it.
+
+### Added
+
+- `ErrClosed` and `DurableOutbox`. `FileOutbox` is a `DurableOutbox`.
+
+### Changed
+
+- **A routine record given once `Close` has begun**, with a `MemoryOutbox` (the default) or any outbox that does not say
+  it is durable, is posted at once, circuit breaker or not. When that fails, `Record` returns an error wrapping
+  `ErrClosed` and the record goes to `DeadLetter`. It used to be put into the outbox, where nothing sent it, and
+  `Record` returned `nil`. With a durable outbox such a record is no longer posted first: it goes to the outbox at once,
+  so that a process that ends does not lose it, and the next run sends it.
+- **Privileged records behave as before**, during `Close` and after it: posted, or an error; never buffered or
+  dead-lettered.
+- `Drain` called once `Close` has begun returns at once.
+- When its context ends, `Close` waits up to half a second more for the drainer to put back the record it holds.
+- A `FileOutbox` syncs each record and its folder before it says it has taken it, so buffering takes longer.
+
+### Fixed
+
+- A `FileOutbox` did not sync what it wrote: a power cut could lose a record it had taken. New spool folders are synced
+  too.
+- A `FileOutbox` that could not remove a file it had to take back said nothing about it.
+- Two `Close` calls at once, `Drain` beside `Close`, or `Flush` beside the drainer could wait until the context ended or
+  leave the drainer running.
+- `Close` could end while a record was still on its way into a `MemoryOutbox`, or while the drainer was about to put one
+  back, and that record was then lost without a line or a `DeadLetter` call.
+
 ## v1.5.0
 
 **A buffered access record is no longer given up.** No signature changes and nothing to change in code; read what

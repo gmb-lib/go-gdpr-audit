@@ -10,11 +10,27 @@ import (
 // ErrOutboxFull is returned by Enqueue when the buffer is at capacity.
 var ErrOutboxFull = errors.New("gdpr-audit: outbox is full")
 
+// ErrClosed is wrapped by the error Record returns when, once Close has begun, a
+// record could not be posted and the outbox ends with the process.
+var ErrClosed = errors.New("gdpr-audit: client is closed")
+
+// DurableOutbox is an Outbox that can say its records outlive the process. Such
+// an outbox takes records also while Close runs and after it, and what is left
+// there is sent by the next run. An Outbox that does not implement this is
+// treated as one that ends with the process.
+type DurableOutbox interface {
+	Outbox
+	// Durable reports whether a record the outbox has taken is still there after
+	// the process has ended.
+	Durable() bool
+}
+
 // Outbox is the local fallback buffer for routine access records that could not
 // be posted synchronously. The default MemoryOutbox is per-pod and NON-DURABLE
 // — production services should supply the shipped disk-backed FileOutbox (or a
 // DB-backed implementation) via Options, and/or a DeadLetter sink, so buffered
-// records survive a crash/redeploy. Implementations must be safe for concurrent
+// records survive a crash/redeploy, and one of your own that is durable should
+// say so (see DurableOutbox). Implementations must be safe for concurrent
 // Enqueue while a single drainer/flusher consumes via Dequeue.
 type Outbox interface {
 	// Enqueue buffers rec, returning ErrOutboxFull when at capacity.
